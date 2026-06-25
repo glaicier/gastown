@@ -1694,9 +1694,24 @@ func classifyIdleRecoveryNeeded(bd *BdCli, workDir, townRoot, rigName, polecatNa
 		),
 	}
 
-	// Cleanup-wisp creation (handleZombieRestart precedent at handlers.go:2196).
-	// Idempotent under the existing findAnyCleanupWisp dedup so the patrol can
-	// re-fire every cycle without wisp explosion.
+	// Cleanup-wisp creation. Mirrors the gt-7vs1 create-then-dedup pattern
+	// at handleZombieRestart:2304-2333 (NOT the older check-then-create
+	// shape) because two concurrent patrol cycles can both observe "no
+	// wisp" and race the create. With 22 stuck polecats × N cycles × 2
+	// racing patrols, a check-then-create loop produces a wisp blizzard
+	// that defeats the visibility-fix purpose.
+	//
+	// Pattern:
+	//   1. Fast-path: if any wisp already exists, attach + done.
+	//   2. Create first as atomic interlock.
+	//   3. Re-scan; if >1 wisp now exists, deterministic winner = lowest ID;
+	//      losers close their own duplicate.
+	//
+	// Mayor ACP interlock (gt-qnp) intentionally NOT applied here:
+	// idle-recovery-needed surfacing is a passive receipt + a tracking
+	// wisp — no restart, no nuke, no destructive action mayor would
+	// want to gate behind ACP review. Compare to handleZombieRestart's
+	// gate at handlers.go:2272-2286 which IS destructive (restart).
 	hookBead := ""
 	if snap != nil {
 		hookBead = snap.HookBead
@@ -1704,15 +1719,37 @@ func classifyIdleRecoveryNeeded(bd *BdCli, workDir, townRoot, rigName, polecatNa
 	if hookBead == "" && input.HookBead != "" {
 		hookBead = input.HookBead
 	}
+
+	// Fast path: an existing wisp from a prior cycle attaches and exits.
 	if existingWisp := findAnyCleanupWisp(bd, workDir, polecatName); existingWisp != "" {
 		zombie.Action = fmt.Sprintf("%s (wisp=%s)", zombie.Action, existingWisp)
 		return zombie, true
 	}
+
+	// No existing wisp — create one as the atomic interlock (gt-7vs1).
 	wispID, err := createCleanupWisp(bd, workDir, polecatName, hookBead, input.Branch)
 	if err != nil {
 		zombie.Error = fmt.Errorf("cleanup wisp: %w", err)
 		zombie.Action = fmt.Sprintf("%s (wisp-failed)", zombie.Action)
 		return zombie, true
+	}
+
+	// Dedup: re-check after creation to detect races with concurrent patrols.
+	// Deterministic winner selection (lowest wisp ID) ensures exactly one
+	// patrol's wisp survives; losers close their own duplicate.
+	allWisps := findAllCleanupWisps(bd, workDir, polecatName)
+	if len(allWisps) > 1 {
+		sort.Strings(allWisps)
+		if wispID != allWisps[0] {
+			// Lost the race — close our duplicate, attach the winner.
+			_, _ = bd.Exec(workDir, "close", wispID, "--reason=duplicate: concurrent patrol race (gt-7vs1)")
+			zombie.Action = fmt.Sprintf("%s (wisp=%s, closed-dup=%s)", zombie.Action, allWisps[0], wispID)
+			return zombie, true
+		}
+		// Won the race — close any duplicate(s) created by other patrols.
+		for _, w := range allWisps[1:] {
+			_, _ = bd.Exec(workDir, "close", w, "--reason=duplicate: concurrent patrol race (gt-7vs1)")
+		}
 	}
 	zombie.Action = fmt.Sprintf("%s (wisp=%s)", zombie.Action, wispID)
 	return zombie, true
