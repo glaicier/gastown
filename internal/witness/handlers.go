@@ -1001,11 +1001,25 @@ func slotOpenDecision(workDir, townRoot, rigName, polecatName, exitType string) 
 	if exitType != string(ExitTypeCompleted) {
 		return polecat.SlotReuseDecision{Reason: "exit-" + strings.ToLower(exitType)}
 	}
+	disposition := polecat.DecideWorkstate(buildPolecatWorkstateInput(workDir, townRoot, rigName, polecatName))
+	return polecat.SlotReuseDecision{Reusable: disposition.Reusable, Reason: disposition.Reason}
+}
+
+// buildPolecatWorkstateInput constructs a fully populated WorkstateInput for the
+// named polecat. Single source of truth used by both slotOpenDecision (which
+// projects it through DecideSlotReuse) and the CrewPatrol idle branch (which
+// projects it through DecideWorkstate to catch idle-recovery-needed
+// polecats the cleanup-status-only check missed — hq-xp2fj).
+//
+// Caller bears the cost of one git stat + (up to) one bd show per polecat.
+// CrewPatrol short-circuits the call when the snapshot looks unconditionally
+// clean (cheap path), so this only fires when recovery is plausibly needed.
+func buildPolecatWorkstateInput(workDir, townRoot, rigName, polecatName string) polecat.WorkstateInput {
 	prefix := beads.GetPrefixForRig(townRoot, rigName)
 	agentID := beads.PolecatBeadIDWithPrefix(prefix, rigName, polecatName)
 	rigBeads := beads.New(workDir)
 	_, fields, err := rigBeads.ForAgentBead().GetAgentBead(agentID)
-	input := polecat.SlotReuseInput{State: polecat.StateIdle, CleanupStatus: polecat.CleanupUnknown, GitCheckFailed: err != nil || fields == nil}
+	input := polecat.WorkstateInput{State: polecat.StateIdle, CleanupStatus: polecat.CleanupUnknown, GitCheckFailed: err != nil || fields == nil}
 	issueID := ""
 	hookSafe := true
 	hookTerminal := false
@@ -1080,7 +1094,7 @@ func slotOpenDecision(workDir, townRoot, rigName, polecatName, exitType string) 
 			input.MRSubmitted = mr != nil
 		}
 	}
-	return polecat.DecideSlotReuse(input)
+	return input
 }
 
 func witnessRecoveryTargetRefs(bd *beads.Beads, fields *beads.AgentFields) []string {
@@ -1575,7 +1589,20 @@ const (
 	// ZombieDoneIntentDead: session died while executing gt done.
 	ZombieDoneIntentDead ZombieClassification = "done-intent-dead"
 	// ZombieIdleDirtySandbox: idle polecat with uncommitted changes.
+	// Kept as a typed value for backward compatibility with externally
+	// persisted patrol receipts (gt-tsut); the CrewPatrol no longer emits
+	// this directly — see ZombieIdleRecoveryNeeded for the broader
+	// idle-stuck classification (hq-xp2fj).
 	ZombieIdleDirtySandbox ZombieClassification = "idle-dirty-sandbox"
+	// ZombieIdleRecoveryNeeded: idle polecat whose DecideWorkstate verdict
+	// is NEEDS_RECOVERY or NEEDS_MQ_SUBMIT — i.e. one of the 7 blocker
+	// classes (cleanup-dirty, hook-still-set, push-failed, mr-failed,
+	// git-dirty, stash, unpushed, active-mr-with-other-blocker,
+	// mq-not-submitted) is in effect. Generalises ZombieIdleDirtySandbox
+	// because gt-s8bq's cleanup-only check missed the 4 non-cleanup
+	// blocker classes, leaving stuck polecats invisible to the patrol
+	// while still counting toward capacity (hq-xp2fj).
+	ZombieIdleRecoveryNeeded ZombieClassification = "idle-recovery-needed"
 	// ZombieSessionDeadActive: session dead but agent state indicates active work.
 	ZombieSessionDeadActive ZombieClassification = "session-dead-active"
 	// ZombieAgentSelfReportedStuck: agent self-reported stuck via heartbeat v2 (gt-3vr5).
@@ -1603,8 +1630,92 @@ func (c ZombieClassification) ImpliesActiveWork() bool {
 		ZombieNeverHeartbeated:
 		return true
 	default:
+		// ZombieIdleDirtySandbox + ZombieIdleRecoveryNeeded fall here:
+		// the polecat is in lifecycle state `idle` (work completed or
+		// stalled), not actively working. Receipts project these as
+		// `orphan` rather than `stale`.
 		return false
 	}
+}
+
+// idleSnapshotLooksHealthy returns true when the snapshot alone proves the
+// polecat is in a clean reusable state — no hook bead, no active MR, no
+// failure flags, cleanup status either "clean" or empty (the empty/unknown
+// case is reconciled against git state later by DecideWorkstate via
+// CanIgnoreStaleCleanupStatus when called). The pre-check exists so the
+// patrol does NOT pay the buildPolecatWorkstateInput cost (3 git calls + bd
+// shows) on every healthy idle polecat per cycle.
+func idleSnapshotLooksHealthy(snap *agentBeadSnapshot) bool {
+	if snap == nil || snap.Fields == nil {
+		return false
+	}
+	if snap.HookBead != "" {
+		return false
+	}
+	if snap.ActiveMR != "" || snap.Fields.ActiveMR != "" {
+		return false
+	}
+	if snap.Fields.PushFailed || snap.Fields.MRFailed {
+		return false
+	}
+	cleanup := snap.Fields.CleanupStatus
+	if cleanup != "" && cleanup != string(polecat.CleanupClean) {
+		return false
+	}
+	return true
+}
+
+// classifyIdleRecoveryNeeded runs DecideWorkstate against the polecat's full
+// state and emits a ZombieIdleRecoveryNeeded result (with cleanup wisp) when
+// the verdict is NEEDS_RECOVERY or NEEDS_MQ_SUBMIT. Returns (zero, false)
+// when the disposition is reusable, PendingMR (idle-pr-open is healthy —
+// refinery owns clearance on merge), or any other terminal-good state.
+//
+// hq-xp2fj: this is the path the legacy cleanup-status-only check skipped
+// for the 22 idle-recovery-needed polecats sitting at 30/30 cap.
+func classifyIdleRecoveryNeeded(bd *BdCli, workDir, townRoot, rigName, polecatName, agentState string, snap *agentBeadSnapshot) (ZombieResult, bool) {
+	input := buildPolecatWorkstateInput(workDir, townRoot, rigName, polecatName)
+	disposition := polecat.DecideWorkstate(input)
+	if !(disposition.Verdict == polecat.WorkstateVerdictNeedsRecovery ||
+		disposition.Verdict == polecat.WorkstateVerdictNeedsMQSubmit) {
+		// PendingMR (idle-pr-open) and SafeToNuke (clean) → healthy idle.
+		return ZombieResult{}, false
+	}
+
+	zombie := ZombieResult{
+		PolecatName:    polecatName,
+		AgentState:     agentState,
+		Classification: ZombieIdleRecoveryNeeded,
+		CleanupStatus:  string(input.CleanupStatus),
+		WasActive:      false,
+		Action: fmt.Sprintf(
+			"detected-idle-recovery-needed (verdict=%s reason=%s blockers=[%s])",
+			disposition.Verdict, disposition.Reason, strings.Join(disposition.Blockers, "; "),
+		),
+	}
+
+	// Cleanup-wisp creation (handleZombieRestart precedent at handlers.go:2196).
+	// Idempotent under the existing findAnyCleanupWisp dedup so the patrol can
+	// re-fire every cycle without wisp explosion.
+	hookBead := ""
+	if snap != nil {
+		hookBead = snap.HookBead
+	}
+	if hookBead == "" && input.HookBead != "" {
+		hookBead = input.HookBead
+	}
+	if existingWisp := findAnyCleanupWisp(bd, workDir, polecatName); existingWisp != "" {
+		zombie.Action = fmt.Sprintf("%s (wisp=%s)", zombie.Action, existingWisp)
+		return zombie, true
+	}
+	wispID, err := createCleanupWisp(bd, workDir, polecatName, hookBead, input.Branch)
+	if err != nil {
+		zombie.Error = fmt.Errorf("cleanup wisp: %w", err)
+		zombie.Action = fmt.Sprintf("%s (wisp-failed)", zombie.Action)
+		return zombie, true
+	}
+	zombie.Action = fmt.Sprintf("%s (wisp=%s)", zombie.Action, wispID)
+	return zombie, true
 }
 
 // ZombieResult describes a detected zombie polecat and the action taken.
@@ -1709,30 +1820,30 @@ func DetectZombiePolecats(bd *BdCli, workDir, rigName string, router *mail.Route
 		doneIntent := extractDoneIntent(labels)
 
 		if sessionAlive {
-			// gt-s8bq: Idle Polecat Heresy fix. Idle polecats are HEALTHY — they
-			// have no hook_bead, agent_state="idle", and their sandbox is preserved
-			// for reuse. Skip them entirely during patrol. Only report if the
-			// sandbox is dirty (uncommitted changes in idle state).
+			// gt-s8bq: Idle Polecat Heresy fix. Idle polecats are HEALTHY when
+			// their state is reusable — no hook_bead, no active_mr, no
+			// pending recovery. But the legacy cleanup-status-only check
+			// missed 3 of the 7 blocker classes DecideWorkstate flags as
+			// `idle-recovery-needed` (hook-still-set, push-failed,
+			// mr-failed, mq-not-submitted) where cleanup_status is literally
+			// "clean", silently treating stuck polecats as healthy and
+			// letting them accumulate against capacity (hq-xp2fj). Detect
+			// stuck-idle via the cheap snapshot pre-check; only pay the
+			// full DecideWorkstate / git-stat cost when recovery is
+			// plausibly needed.
 			agentState := ""
 			if snap != nil {
 				agentState = snap.AgentState
 			}
 			if beads.AgentState(agentState) == AgentStateIdle {
-				cleanupStatus := snap.cleanupStatus()
-				if cleanupStatus != "" && cleanupStatus != "clean" {
-					// ZFC (gt-5rne): Report data, don't escalate. The witness agent
-					// decides whether dirty idle state warrants escalation.
-					zombie := ZombieResult{
-						PolecatName:    polecatName,
-						AgentState:     agentState,
-						Classification: ZombieIdleDirtySandbox,
-						CleanupStatus:  cleanupStatus,
-						WasActive:      false,
-						Action:         "detected-dirty-idle-polecat",
+				if snap == nil || !idleSnapshotLooksHealthy(snap) {
+					if zombie, found := classifyIdleRecoveryNeeded(bd, workDir, townRoot, rigName, polecatName, agentState, snap); found {
+						result.Zombies = append(result.Zombies, zombie)
 					}
-					result.Zombies = append(result.Zombies, zombie)
 				}
-				// Clean idle polecat — healthy, skip entirely.
+				// Either confirmed healthy via cheap pre-check OR cleared by
+				// full DecideWorkstate — skip the active-zombie detection
+				// path below.
 				continue
 			}
 
