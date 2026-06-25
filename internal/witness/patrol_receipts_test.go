@@ -71,6 +71,11 @@ func TestReceiptVerdictForZombie_AllStates(t *testing.T) {
 		{name: "done-intent-dead", classification: ZombieDoneIntentDead, wasActive: true, want: PatrolVerdictStale},
 		{name: "session-dead-active", classification: ZombieSessionDeadActive, wasActive: true, want: PatrolVerdictStale},
 		{name: "idle-dirty-sandbox", classification: ZombieIdleDirtySandbox, want: PatrolVerdictOrphan},
+		// hq-xp2fj: broader idle-stuck classification covers cleanup-* +
+		// hook-still-set + push/mr-failed + mq-not-submitted. All project
+		// to orphan because the polecat is in lifecycle state idle (not
+		// actively working) — recovery is required before reuse.
+		{name: "idle-recovery-needed", classification: ZombieIdleRecoveryNeeded, want: PatrolVerdictOrphan},
 
 		// Real agent states with classification
 		{name: "active working", state: "working", classification: ZombieSessionDeadActive, wasActive: true, want: PatrolVerdictStale},

@@ -23,6 +23,129 @@ type testMayorEvent struct {
 	Payload map[string]string `json:"payload"`
 }
 
+// TestIdleSnapshotLooksHealthy — hq-xp2fj cheap pre-check for the patrol's
+// idle branch. The full buildPolecatWorkstateInput path runs git + bd shows;
+// when the snapshot alone proves the polecat is in a clean reusable state
+// we skip the cost. The 7 blocker classes that flag idle-recovery-needed
+// must each cause this to return false; the all-clear shape must return true.
+func TestIdleSnapshotLooksHealthy(t *testing.T) {
+	tests := []struct {
+		name string
+		snap *agentBeadSnapshot
+		want bool
+	}{
+		{
+			name: "nil snapshot fails closed",
+			snap: nil,
+			want: false,
+		},
+		{
+			name: "nil fields fails closed",
+			snap: &agentBeadSnapshot{},
+			want: false,
+		},
+		{
+			name: "all-clear: empty hook + active_mr + flags + cleanup=clean",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "clean"}},
+			want: true,
+		},
+		{
+			name: "all-clear with empty cleanup_status (reconciled later by DecideWorkstate)",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{}},
+			want: true,
+		},
+		{
+			name: "hook_bead set → recovery suspected",
+			snap: &agentBeadSnapshot{
+				HookBead: "gt-stuck",
+				Fields:   &beads.AgentFields{CleanupStatus: "clean", HookBead: "gt-stuck"},
+			},
+			want: false,
+		},
+		{
+			name: "active_mr on snapshot top-level → recovery suspected (could be idle-pr-open)",
+			snap: &agentBeadSnapshot{
+				ActiveMR: "gt-mr-1",
+				Fields:   &beads.AgentFields{CleanupStatus: "clean"},
+			},
+			want: false,
+		},
+		{
+			name: "active_mr on fields only → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "clean", ActiveMR: "gt-mr-1"},
+			},
+			want: false,
+		},
+		{
+			name: "push_failed → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "clean", PushFailed: true},
+			},
+			want: false,
+		},
+		{
+			name: "mr_failed → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "clean", MRFailed: true},
+			},
+			want: false,
+		},
+		{
+			name: "cleanup_status=has_uncommitted → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "has_uncommitted"},
+			},
+			want: false,
+		},
+		{
+			name: "cleanup_status=has_unpushed → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "has_unpushed"},
+			},
+			want: false,
+		},
+		{
+			name: "cleanup_status=has_stash → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "has_stash"},
+			},
+			want: false,
+		},
+		{
+			name: "cleanup_status=unknown → recovery suspected",
+			snap: &agentBeadSnapshot{
+				Fields: &beads.AgentFields{CleanupStatus: "unknown"},
+			},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := idleSnapshotLooksHealthy(tt.snap)
+			if got != tt.want {
+				t.Errorf("idleSnapshotLooksHealthy() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestZombieIdleRecoveryNeededIsNonActive — patrol receipt projection
+// (patrol_receipts.go:36) keys on ZombieClassification.ImpliesActiveWork().
+// ZombieIdleRecoveryNeeded describes polecats in lifecycle state `idle`
+// (work done or stalled, no active session/work), so it MUST project to
+// PatrolVerdictOrphan, not PatrolVerdictStale.
+func TestZombieIdleRecoveryNeededIsNonActive(t *testing.T) {
+	if ZombieIdleRecoveryNeeded.ImpliesActiveWork() {
+		t.Errorf("ZombieIdleRecoveryNeeded.ImpliesActiveWork() = true, want false (idle is not active)")
+	}
+	// Sanity check the receipt projection too.
+	z := ZombieResult{Classification: ZombieIdleRecoveryNeeded}
+	if got := receiptVerdictForZombie(z); got != PatrolVerdictOrphan {
+		t.Errorf("receiptVerdictForZombie(ZombieIdleRecoveryNeeded) = %q, want %q", got, PatrolVerdictOrphan)
+	}
+}
+
 func setupSlotOpenTestTown(t *testing.T) (string, string) {
 	t.Helper()
 	townRoot := t.TempDir()
