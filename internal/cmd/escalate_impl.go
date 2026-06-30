@@ -725,6 +725,21 @@ func executeExternalActions(actions []string, cfg *config.EscalationConfig, bead
 			}
 			statuses = append(statuses, status)
 
+		case action == "teams":
+			status := deliveryStatus{Channel: "teams", Target: "teams", Severity: severity}
+			if cfg.Contacts.TeamsWebhook == "" {
+				status.Warning = "contacts.teams_webhook not configured"
+				style.PrintWarning("teams action skipped: contacts.teams_webhook not configured in settings/escalation.json")
+			} else {
+				if err := sendEscalationTeams(cfg, beadID, severity, description); err != nil {
+					status.Error = err.Error()
+					style.PrintWarning("teams post failed: %v", err)
+				} else {
+					status.RuntimeNotified = true
+					fmt.Printf("  💬 Posted to Teams\n")
+				}
+			}
+			statuses = append(statuses, status)
 		case action == "slack":
 			status := deliveryStatus{Channel: "slack", Target: "slack", Severity: severity}
 			if cfg.Contacts.SlackWebhook == "" {
@@ -787,6 +802,52 @@ func sendEscalationEmail(cfg *config.EscalationConfig, beadID, severity, descrip
 	}
 
 	return smtp.SendMail(addr, auth, from, []string{to}, []byte(body))
+}
+
+// sendEscalationTeams posts an escalation notification to a Microsoft Teams
+// incoming webhook using the message/attachments adaptive-card envelope.
+func sendEscalationTeams(cfg *config.EscalationConfig, beadID, severity, description string) error {
+	severityEmoji := map[string]string{
+		"critical": "🔴",
+		"high":     "🟠",
+		"medium":   "🟡",
+	}
+	emoji := severityEmoji[severity]
+	if emoji == "" {
+		emoji = "⚪"
+	}
+	text := fmt.Sprintf("%s **[%s] Escalation %s**\n\n%s\n\n_Acknowledge:_ `gt escalate ack %s`",
+		emoji, strings.ToUpper(severity), beadID, description, beadID)
+	card := map[string]any{
+		"type": "message",
+		"attachments": []any{
+			map[string]any{
+				"contentType": "application/vnd.microsoft.card.adaptive",
+				"content": map[string]any{
+					"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+					"type":    "AdaptiveCard",
+					"version": "1.2",
+					"body": []any{
+						map[string]any{"type": "TextBlock", "wrap": true, "text": text},
+					},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(card)
+	if err != nil {
+		return fmt.Errorf("marshaling teams payload: %w", err)
+	}
+	resp, err := http.Post(cfg.Contacts.TeamsWebhook, "application/json", strings.NewReader(string(body)))
+	if err != nil {
+		return fmt.Errorf("posting to teams: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("teams webhook returned %d: %s", resp.StatusCode, string(respBody))
+	}
+	return nil
 }
 
 // sendEscalationSlack posts an escalation notification to a Slack webhook.
