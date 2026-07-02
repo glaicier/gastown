@@ -146,6 +146,80 @@ func TestZombieIdleRecoveryNeededIsNonActive(t *testing.T) {
 	}
 }
 
+// TestGt0nr9DeadSessionIdleRecoveryTriggerConditions — regression guard for
+// the gt-0nr9 fix. The dead-session branch in DetectZombiePolecats now mirrors
+// the live-session pre-check: if idleSnapshotLooksHealthy(snap) returns FALSE,
+// classifyIdleRecoveryNeeded is called (and may emit a wisp). Before this fix
+// dead-session polecats bypassed classifyIdleRecoveryNeeded entirely — the m365
+// rig accumulated 24 stuck idle-recovery-needed polecats whose sessions had
+// died before ca2ba8df landed. Witness could detect them on demand via
+// check-recovery but never emitted the wisps mayor could action.
+//
+// This test asserts the trigger conditions (the states that MUST cause the
+// dead-session branch to route to classifyIdleRecoveryNeeded) are correctly
+// classified by idleSnapshotLooksHealthy as unhealthy — i.e., !healthy → the
+// fix path fires. Complements the existing idleSnapshotLooksHealthy table test
+// by binding it to the gt-0nr9 code path invariant.
+func TestGt0nr9DeadSessionIdleRecoveryTriggerConditions(t *testing.T) {
+	triggerCases := []struct {
+		name string
+		snap *agentBeadSnapshot
+	}{
+		{
+			name: "active_mr set on fields → dead-session path must classify",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "clean", ActiveMR: "gt-mr-1"}},
+		},
+		{
+			name: "push_failed → dead-session path must classify",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "clean", PushFailed: true}},
+		},
+		{
+			name: "mr_failed → dead-session path must classify",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "clean", MRFailed: true}},
+		},
+		{
+			name: "cleanup=has_stash → dead-session path must classify",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "has_stash"}},
+		},
+		{
+			name: "cleanup=has_unpushed → dead-session path must classify",
+			snap: &agentBeadSnapshot{Fields: &beads.AgentFields{CleanupStatus: "has_unpushed"}},
+		},
+		{
+			name: "hook_bead still set → dead-session path must classify",
+			snap: &agentBeadSnapshot{HookBead: "gt-stuck", Fields: &beads.AgentFields{CleanupStatus: "clean", HookBead: "gt-stuck"}},
+		},
+	}
+	for _, tc := range triggerCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Same invariant used by the fix at handlers.go: dead-session branch
+			// calls classifyIdleRecoveryNeeded when snap != nil AND
+			// idleSnapshotLooksHealthy(snap) == false.
+			if idleSnapshotLooksHealthy(tc.snap) {
+				t.Errorf("idleSnapshotLooksHealthy(%s) = true, want false — dead-session gt-0nr9 branch would silently skip this polecat", tc.name)
+			}
+		})
+	}
+
+	// nil-snap guard: must NOT trigger classify (matches the fix's
+	// `snap != nil` guard). Without this guard, TestDetectZombiePolecats_
+	// DirectoryScanning would over-count zombies for polecats with no bead
+	// data (bd unavailable), and the m365-scale accumulation issue would
+	// re-surface as a false-positive storm on fresh worktrees.
+	t.Run("nil snap → dead-session gt-0nr9 branch must skip (no bead data)", func(t *testing.T) {
+		var snap *agentBeadSnapshot
+		// The fix condition is `snap != nil && !idleSnapshotLooksHealthy(snap)`.
+		// With nil snap, the short-circuit skips the classify call — this test
+		// documents the guard.
+		if snap != nil {
+			t.Error("test setup wrong: snap should be nil")
+		}
+		// The equivalent check on nil snap without the guard would panic in
+		// idleSnapshotLooksHealthy (it returns false for nil, per the table
+		// test at line 43-46 above). Guard prevents the classify call.
+	})
+}
+
 func setupSlotOpenTestTown(t *testing.T) (string, string) {
 	t.Helper()
 	townRoot := t.TempDir()

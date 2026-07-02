@@ -1890,6 +1890,29 @@ func DetectZombiePolecats(bd *BdCli, workDir, rigName string, router *mail.Route
 			continue // Either handled or not a zombie
 		}
 
+		// gt-0nr9: dead-session polecats can still be stuck in idle-recovery-needed
+		// (hook-still-set, push/mr-failed, mq-not-submitted, has-stash, has-unpushed).
+		// The live-session branch at lines 1859-1885 handles these when the tmux
+		// session is alive; this mirrors the same classifier + wisp creation path
+		// for dead-session polecats. Without it, m365 accumulated 24 stuck
+		// idle-recovery-needed polecats whose sessions had died before ca2ba8df
+		// landed — witness could see them via check-recovery on demand but never
+		// emitted the wisps mayor could action.
+		//
+		// Gate on snap != nil so we don't over-trigger when bd is unavailable or
+		// the polecat has no bead data (TestDetectZombiePolecats_DirectoryScanning
+		// exercises exactly this — 3 dirs with no bead data must produce 0 zombies).
+		// The live-session branch's own guard (AgentStateIdle check) implicitly
+		// requires snap.AgentState which is empty when snap == nil; we mirror that
+		// invariant explicitly here since dead-session polecats often have empty
+		// AgentState even when their fields carry real recovery-needed signals.
+		if snap != nil && !idleSnapshotLooksHealthy(snap) {
+			if zombie, found := classifyIdleRecoveryNeeded(bd, workDir, townRoot, rigName, polecatName, snap.AgentState, snap); found {
+				result.Zombies = append(result.Zombies, zombie)
+				continue
+			}
+		}
+
 		if zombie, found := detectZombieDeadSession(bd, workDir, townRoot, rigName, polecatName, sessionName, t, doneIntent, detectedAt, witCfg, snap); found {
 			result.Zombies = append(result.Zombies, zombie)
 		}
